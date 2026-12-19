@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """固定评测协议：跑若干回合，产出 ``eval.json`` 与 ``summary.csv``。
 
-按 ``Background.md`` §6 评测协议：最终在标准赛道 100 回合、3 个种子上评估，
-报告成功率（含 Wilson 区间）、回报、步数与撞墙率。比较不同塑形配置时统一
-使用「关闭塑形的固定评测奖励」：若 ``info["reward_components"]`` 含
-``total`` 与 ``shaping``，则评测回报按 ``total - shaping`` 累加，避免直接比较
-被塑形项放大的训练回报。
+按 ``Background.md`` §6 评测协议：最终在标准赛道与预留未见弯道上各评估 100
+回合、3 个种子，报告成功率（含 Wilson 区间）、回报、步数、撞墙率与横向偏差。
+比较不同塑形配置时统一使用「关闭塑形的固定评测奖励」：若
+``info["reward_components"]`` 含 ``total`` 与 ``shaping``，则评测回报按
+``total - shaping`` 累加，避免直接比较被塑形项放大的训练回报。
+
+横向偏差优先取 ``info`` 中的 ``lateral`` / ``lateral_offset`` /
+``lateral_deviation``，否则回退到观测最后一维（``Background.md`` §4.2 的
+横向偏移分量）。若环境包了 ``ObsNormWrapper``，观测已被归一化，应由环境工厂
+在 ``info`` 中提供上述键，否则该指标记为 ``None``。
 
 按 ``Background.md`` §8「禁止跨模块直接 import 具体实现」，环境与智能体通过
 ``module:factory`` 规格字符串在运行时加载，脚本顶层不导入任何他人模块：
@@ -16,6 +21,10 @@
         --env-spec racetrack_rl.envs.race_env:make_env \\
         --agent-spec racetrack_rl.agents.dqn:load_agent --seeds 0,1,2 \\
         --out results/eval --json
+
+    # 标准赛道 + 预留未见弯道两组评测
+    python scripts/evaluate.py --checkpoint checkpoints/best.pt --episodes 100 \\
+        --track-ids straight,easy --out results/eval --json
 
 工厂约定：``env_factory(seed=<int>)`` 返回满足 Gymnasium 五元组接口的环境；
 ``agent_factory(checkpoint=<str|None>)`` 返回带 ``act(obs, explore=False)``
@@ -31,6 +40,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+import numpy as np
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
@@ -43,8 +54,17 @@ from racetrack_rl.utils.metrics import (  # noqa: E402
 
 # 评测日志字段：与 utils/metrics.evaluate_episodes 的输入契约一致。
 EVAL_LOG_FIELDS: tuple[str, ...] = (
-    "episode", "seed", "return", "success", "steps", "crashed", "track_id",
+    "episode", "seed", "return", "success", "steps", "crashed",
+    "mean_abs_lateral", "max_abs_lateral", "track_id",
 )
+
+# 多种子聚合的键：显式包含撞墙率与横向偏差（Background.md §6 要求报告）。
+AGGREGATE_KEYS: tuple[str, ...] = (
+    "success_rate", "mean_return", "mean_steps", "crash_rate",
+    "mean_abs_lateral", "max_abs_lateral",
+)
+
+_LATERAL_KEYS = ("lateral", "lateral_offset", "lateral_deviation")
 
 DEFAULT_ENV_SPEC = "racetrack_rl.envs.race_env:make_env"
 DEFAULT_AGENT_SPEC = "racetrack_rl.agents.dqn:load_agent"
@@ -147,6 +167,26 @@ def episode_success(
     return bool(terminated) and not truncated and not _crashed(info)
 
 
+def lateral_abs(obs: Any, info: Mapping[str, Any]) -> Optional[float]:
+    """返回当前步的横向偏差绝对值；无法获取时返回 ``None``。
+
+    优先读 ``info`` 中的横向键（未归一化的真实值），否则回退到观测最后一维。
+    """
+    for key in _LATERAL_KEYS:
+        if key in info:
+            try:
+                return abs(float(info[key]))
+            except (TypeError, ValueError):
+                return None
+    try:
+        values = np.asarray(obs, dtype=np.float32).ravel()
+    except (TypeError, ValueError):
+        return None
+    if values.size == 0:
+        return None
+    return abs(float(values[-1]))
+
+
 def run_episode(
     env: Any,
     agent: Any,
@@ -167,6 +207,7 @@ def run_episode(
     steps = 0
     done = False
     last_info: Mapping[str, Any] = info
+    laterals: list[float] = []
     terminated = truncated = False
     while not done:
         action = agent.act(obs, explore=False)
@@ -175,6 +216,9 @@ def run_episode(
         total_return += unshaped_reward(reward, info)
         steps += 1
         last_info = info
+        deviation = lateral_abs(obs, info)
+        if deviation is not None:
+            laterals.append(deviation)
         done = bool(terminated) or bool(truncated)
         if max_steps is not None and steps >= max_steps:
             truncated = True
@@ -187,6 +231,8 @@ def run_episode(
         "success": episode_success(last_info, bool(terminated), bool(truncated)),
         "steps": steps,
         "crashed": _crashed(last_info),
+        "mean_abs_lateral": (sum(laterals) / len(laterals)) if laterals else None,
+        "max_abs_lateral": max(laterals) if laterals else None,
         "track_id": track_id,
     }
 
@@ -201,45 +247,65 @@ def evaluate(
     checkpoint: Optional[str] = None,
     max_steps: Optional[int] = None,
     track_id: Optional[str] = None,
+    track_ids: Optional[Sequence[str]] = None,
     env_spec: str = "",
     agent_spec: str = "",
 ) -> dict[str, Any]:
-    """执行完整评测，写 ``eval.json`` / ``summary.csv`` / ``summary.jsonl``。"""
+    """执行完整评测，写 ``eval.json`` / ``summary.csv`` / ``summary.jsonl``。
+
+    ``track_ids`` 给出多条赛道（如标准赛道 + 预留未见弯道）时，逐条赛道分别
+    汇总到 ``report["tracks"]``；顶层 ``seeds`` / ``aggregate`` 保留**第一条
+    赛道**的结果，便于与单赛道调用保持一致。
+    """
     if isinstance(episodes, bool) or not isinstance(episodes, int) or episodes < 1:
         raise ValueError(f"episodes 必须是正整数，收到 {episodes!r}")
     seed_tuple = tuple(seeds)
     if not seed_tuple:
         raise ValueError("seeds 不能为空")
+    if track_ids is not None:
+        tracks: tuple[Optional[str], ...] = tuple(track_ids)
+        if not tracks or any(not isinstance(t, str) or not t.strip() for t in tracks):
+            raise ValueError(f"track_ids 必须是非空字符串序列，收到 {track_ids!r}")
+    else:
+        tracks = (track_id,)
 
     directory = Path(out_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    seed_summaries: list[dict[str, Any]] = []
+    track_reports: list[dict[str, Any]] = []
 
     with MetricsLogger(directory, fieldnames=EVAL_LOG_FIELDS, filename="summary") as logger:
-        for seed in seed_tuple:
-            env = env_factory(seed=seed)
-            agent = agent_factory(checkpoint=checkpoint)
-            records: list[dict[str, Any]] = []
-            try:
-                for episode in range(episodes):
-                    record = run_episode(
-                        env, agent, seed=seed, episode=episode,
-                        max_steps=max_steps, track_id=track_id,
-                    )
-                    records.append(record)
-                    logger.log(record)
-            finally:
-                close = getattr(env, "close", None)
-                if callable(close):
-                    close()
-            seed_summaries.append({"seed": seed, "summary": evaluate_episodes(records)})
+        for current_track in tracks:
+            seed_summaries: list[dict[str, Any]] = []
+            for seed in seed_tuple:
+                env = env_factory(seed=seed)
+                agent = agent_factory(checkpoint=checkpoint)
+                records: list[dict[str, Any]] = []
+                try:
+                    for episode in range(episodes):
+                        record = run_episode(
+                            env, agent, seed=seed, episode=episode,
+                            max_steps=max_steps, track_id=current_track,
+                        )
+                        records.append(record)
+                        logger.log(record)
+                finally:
+                    close = getattr(env, "close", None)
+                    if callable(close):
+                        close()
+                seed_summaries.append({"seed": seed, "summary": evaluate_episodes(records)})
 
-    # 显式包含 crash_rate：Background.md §6 要求报告撞墙率，
-    # 而 aggregate_seeds 的默认 keys 不含该项。
-    aggregate = aggregate_seeds(
-        [item["summary"] for item in seed_summaries],
-        keys=("success_rate", "mean_return", "mean_steps", "crash_rate"),
-    )
+            # 显式包含 crash_rate 与横向偏差：Background.md §6 要求报告，
+            # 而 aggregate_seeds 的默认 keys 不含这些项。
+            aggregate = aggregate_seeds(
+                [item["summary"] for item in seed_summaries], keys=AGGREGATE_KEYS
+            )
+            track_reports.append({
+                "track_id": current_track,
+                "seeds": seed_summaries,
+                "aggregate": aggregate,
+            })
+
+    primary = track_reports[0]
     report: dict[str, Any] = {
         "protocol": {
             "episodes": episodes,
@@ -247,12 +313,14 @@ def evaluate(
             "reward": "unshaped: total - shaping from info.reward_components when available",
             "checkpoint": checkpoint,
             "max_steps": max_steps,
-            "track_id": track_id,
+            "track_id": primary["track_id"],
+            "track_ids": [item["track_id"] for item in track_reports],
             "env_spec": env_spec,
             "agent_spec": agent_spec,
         },
-        "seeds": seed_summaries,
-        "aggregate": aggregate,
+        "seeds": primary["seeds"],
+        "aggregate": primary["aggregate"],
+        "tracks": track_reports,
         "files": {
             "eval_json": str(directory / "eval.json"),
             "summary_csv": str(directory / "summary.csv"),
@@ -277,17 +345,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--out", default="results/eval", help="输出目录")
     parser.add_argument("--max-steps", type=int, default=None, help="单回合步数上限（保险）")
     parser.add_argument("--track-id", default=None, help="通过 reset(options=...) 指定赛道")
+    parser.add_argument("--track-ids", default=None,
+                        help="逗号分隔的多条赛道（标准赛道 + 预留未见弯道），优先于 --track-id")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
     args = parser.parse_args(argv)
 
     try:
         seeds = parse_seeds(args.seeds)
+        track_ids = None
+        if args.track_ids is not None:
+            track_ids = [part.strip() for part in args.track_ids.split(",")]
         env_factory = load_factory(args.env_spec)
         agent_factory = load_factory(args.agent_spec)
         report = evaluate(
             env_factory, agent_factory, episodes=args.episodes, seeds=seeds,
             out_dir=args.out, checkpoint=args.checkpoint,
             max_steps=args.max_steps, track_id=args.track_id,
+            track_ids=track_ids,
             env_spec=args.env_spec, agent_spec=args.agent_spec,
         )
     except (ValueError, TypeError, RuntimeError) as exc:
@@ -297,15 +371,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
-        agg = report["aggregate"]
-        rate = agg.get("success_rate_mean")
-        text = (
-            f"episodes: {report['protocol']['episodes']} x {len(report['protocol']['seeds'])} seeds\n"
-            f"success_rate_mean: {'n/a' if rate is None else f'{rate:.4f}'}\n"
-            f"eval_json: {report['files']['eval_json']}\n"
-            f"summary_csv: {report['files']['summary_csv']}"
-        )
-        print(text)
+        for item in report["tracks"]:
+            rate = item["aggregate"].get("success_rate_mean")
+            lateral = item["aggregate"].get("mean_abs_lateral_mean")
+            text = (
+                f"track: {item['track_id']}\n"
+                f"episodes: {report['protocol']['episodes']} x "
+                f"{len(report['protocol']['seeds'])} seeds\n"
+                f"success_rate_mean: {'n/a' if rate is None else f'{rate:.4f}'}\n"
+                f"mean_abs_lateral: {'n/a' if lateral is None else f'{lateral:.4f}'}"
+            )
+            print(text)
+        print(f"eval_json: {report['files']['eval_json']}")
+        print(f"summary_csv: {report['files']['summary_csv']}")
     return 0
 
 

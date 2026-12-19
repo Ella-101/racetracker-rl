@@ -55,8 +55,9 @@ def evaluate_episodes(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """汇总一组评测回合。
 
     每条回合记录必须包含 ``success``（bool）与 ``return``（数值）；
-    可选包含 ``steps``（数值）与 ``crashed``（bool）。缺少可选字段时对应
-    汇总值为 ``None``。
+    可选包含 ``steps``（数值）、``crashed``（bool）、``mean_abs_lateral`` 与
+    ``max_abs_lateral``（数值，横向偏差，``Background.md`` §6 要求报告）。
+    缺少可选字段时对应汇总值为 ``None``。
     """
     if not episodes:
         raise ValueError("episodes 不能为空")
@@ -65,8 +66,12 @@ def evaluate_episodes(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     returns: list[float] = []
     steps: list[float] = []
     crashes = 0
+    mean_laterals: list[float] = []
+    max_laterals: list[float] = []
     has_steps = True
     has_crashed = True
+    has_mean_lateral = True
+    has_max_lateral = True
 
     for idx, episode in enumerate(episodes):
         if not isinstance(episode, Mapping):
@@ -86,6 +91,18 @@ def evaluate_episodes(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 crashes += 1
         else:
             has_crashed = False
+        for key, bucket, flag in (
+            ("mean_abs_lateral", mean_laterals, "mean"),
+            ("max_abs_lateral", max_laterals, "max"),
+        ):
+            value = episode.get(key)
+            if value is None:
+                if flag == "mean":
+                    has_mean_lateral = False
+                else:
+                    has_max_lateral = False
+            else:
+                bucket.append(float(value))
 
     n = len(episodes)
     ci_low, ci_high = wilson_interval(successes, n)
@@ -100,6 +117,11 @@ def evaluate_episodes(episodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "std_return": std_return,
         "mean_steps": (sum(steps) / n) if has_steps else None,
         "crash_rate": (crashes / n) if has_crashed else None,
+        # 横向偏差：回合均值的平均与回合最大值的最大（任一回合缺字段则整体为 None）
+        "mean_abs_lateral": (
+            sum(mean_laterals) / len(mean_laterals) if has_mean_lateral else None
+        ),
+        "max_abs_lateral": max(max_laterals) if has_max_lateral else None,
     }
 
 

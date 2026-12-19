@@ -118,6 +118,40 @@ def test_evaluate_episodes_missing_required_fields():
         evaluate_episodes([])
 
 
+def test_evaluate_episodes_lateral_summary():
+    episodes = [
+        {"success": True, "return": 1.0, "mean_abs_lateral": 0.2, "max_abs_lateral": 0.4},
+        {"success": True, "return": 2.0, "mean_abs_lateral": 0.4, "max_abs_lateral": 0.9},
+    ]
+    summary = evaluate_episodes(episodes)
+    assert summary["mean_abs_lateral"] == pytest.approx(0.3)
+    assert summary["max_abs_lateral"] == pytest.approx(0.9)
+
+
+def test_evaluate_episodes_lateral_missing_partial_or_none():
+    missing = evaluate_episodes([{"success": True, "return": 1.0}])
+    assert missing["mean_abs_lateral"] is None
+    assert missing["max_abs_lateral"] is None
+
+    partial = evaluate_episodes([
+        {"success": True, "return": 1.0, "mean_abs_lateral": 0.2},
+        {"success": True, "return": 2.0},
+    ])
+    assert partial["mean_abs_lateral"] is None
+    assert partial["max_abs_lateral"] is None
+
+    explicit_none = evaluate_episodes([
+        {"success": True, "return": 1.0, "mean_abs_lateral": None, "max_abs_lateral": 0.5},
+    ])
+    assert explicit_none["mean_abs_lateral"] is None
+    assert explicit_none["max_abs_lateral"] == pytest.approx(0.5)
+
+
+def test_evaluate_episodes_full_summary_has_lateral_keys():
+    summary = evaluate_episodes([{"success": True, "return": 1.0}])
+    assert set(summary) >= {"mean_abs_lateral", "max_abs_lateral"}
+
+
 def test_aggregate_seeds_mean_std():
     summaries = [
         {"success_rate": 0.7, "mean_return": 50.0, "mean_steps": 100.0},

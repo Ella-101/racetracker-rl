@@ -27,13 +27,14 @@ evaluate_script = _load_script()
 
 
 class ToyEnv:
-    """合成环境：固定步数后到达终点，info 含可控的塑形分量。"""
+    """合成环境：固定步数后到达终点，info 含可控的塑形分量与横向偏差。"""
 
-    def __init__(self, seed=0, *, n_steps=3, success=True, shaping=0.2):
+    def __init__(self, seed=0, *, n_steps=3, success=True, shaping=0.2, lateral=0.25):
         self.seed = seed
         self.n_steps = n_steps
         self.success = success
         self.shaping = shaping
+        self.lateral = lateral
         self.t = 0
         self.reset_calls = []
         self.closed = False
@@ -52,6 +53,8 @@ class ToyEnv:
                 "shaping": self.shaping, "total": 1.0 + self.shaping,
             }
         }
+        if self.lateral is not None:
+            info["lateral"] = self.lateral
         if done:
             info["reached_goal"] = self.success
             if not self.success:
@@ -215,6 +218,87 @@ def test_run_episode_failure_records_crash():
     assert record["crashed"] is True
 
 
+# ------------------------------ 横向偏差 ------------------------------
+
+
+def test_run_episode_records_lateral_from_info():
+    env, agent = ToyEnv(lateral=0.25), ConstantAgent()
+    record = evaluate_script.run_episode(env, agent, seed=0, episode=0)
+    assert record["mean_abs_lateral"] == pytest.approx(0.25)
+    assert record["max_abs_lateral"] == pytest.approx(0.25)
+
+
+def test_run_episode_lateral_falls_back_to_last_obs_component():
+    class ObsLateralEnv(ToyEnv):
+        def step(self, action):
+            obs, reward, terminated, truncated, info = super().step(action)
+            return [0.0, -0.4], reward, terminated, truncated, info
+
+    env, agent = ObsLateralEnv(lateral=None), ConstantAgent()
+    record = evaluate_script.run_episode(env, agent, seed=0, episode=0)
+    assert record["mean_abs_lateral"] == pytest.approx(0.4)
+    assert record["max_abs_lateral"] == pytest.approx(0.4)
+
+
+def test_run_episode_lateral_none_when_unavailable():
+    class EmptyObsEnv(ToyEnv):
+        def step(self, action):
+            obs, reward, terminated, truncated, info = super().step(action)
+            return [], reward, terminated, truncated, info
+
+    env, agent = EmptyObsEnv(lateral=None), ConstantAgent()
+    record = evaluate_script.run_episode(env, agent, seed=0, episode=0)
+    assert record["mean_abs_lateral"] is None
+    assert record["max_abs_lateral"] is None
+
+
+def test_lateral_abs_prefers_info_and_rejects_bad_value():
+    assert evaluate_script.lateral_abs([0.0, 0.9], {"lateral": 0.3}) == pytest.approx(0.3)
+    assert evaluate_script.lateral_abs([0.0, -0.5], {}) == pytest.approx(0.5)
+    assert evaluate_script.lateral_abs([0.0, 0.5], {"lateral": "bad"}) is None
+    assert evaluate_script.lateral_abs([], {}) is None
+
+
+# ------------------------------ 多赛道评测 ------------------------------
+
+
+def test_evaluate_multiple_tracks(tmp_path):
+    created = []
+
+    def env_factory(seed=0):
+        env = ToyEnv(seed=seed)
+        created.append(env)
+        return env
+
+    report = evaluate_script.evaluate(
+        env_factory, make_agent, episodes=2, seeds=(0,), out_dir=tmp_path / "eval",
+        track_ids=["straight", "easy"],
+    )
+    assert report["protocol"]["track_ids"] == ["straight", "easy"]
+    assert report["protocol"]["track_id"] == "straight"
+    assert [item["track_id"] for item in report["tracks"]] == ["straight", "easy"]
+    assert report["aggregate"] == report["tracks"][0]["aggregate"]
+    assert created[0].reset_calls[0][1] == {"track_id": "straight"}
+    assert created[1].reset_calls[0][1] == {"track_id": "easy"}
+    lines = (tmp_path / "eval" / "summary.csv").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 + 2 * 2  # 表头 + 2 赛道 × 2 回合
+
+
+def test_evaluate_track_ids_validation(tmp_path):
+    for bad in ([], ["  "], [None]):
+        with pytest.raises(ValueError, match="track_ids"):
+            evaluate_script.evaluate(make_env, make_agent, out_dir=tmp_path / "eval",
+                                     track_ids=bad)
+
+
+def test_evaluate_aggregate_includes_lateral(tmp_path):
+    report = evaluate_script.evaluate(make_env, make_agent, episodes=2, seeds=(0, 1),
+                                      out_dir=tmp_path / "eval")
+    assert report["aggregate"]["mean_abs_lateral_mean"] == pytest.approx(0.25)
+    assert report["aggregate"]["max_abs_lateral_mean"] == pytest.approx(0.25)
+    assert report["seeds"][0]["summary"]["mean_abs_lateral"] == pytest.approx(0.25)
+
+
 # -------------------------------- evaluate --------------------------------
 
 
@@ -330,3 +414,16 @@ def test_cli_bad_seeds_returns_one(tmp_path, capsys):
     code = evaluate_script.main(["--seeds", "x", "--out", str(tmp_path / "eval")])
     assert code == 1
     assert "error:" in capsys.readouterr().err
+
+
+def test_cli_track_ids(tmp_path, capsys):
+    code = evaluate_script.main([
+        "--env-spec", f"{__name__}:make_env",
+        "--agent-spec", f"{__name__}:make_agent",
+        "--episodes", "2", "--seeds", "0", "--track-ids", "straight, easy",
+        "--out", str(tmp_path / "eval"), "--json",
+    ])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["protocol"]["track_ids"] == ["straight", "easy"]
+    assert len(payload["tracks"]) == 2
